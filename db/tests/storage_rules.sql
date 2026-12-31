@@ -70,6 +70,17 @@ insert into results (name, pass) values
   ('a vessel update with nulls keeps the known fields',
     (select name = 'TEST FERRY' and ais_type = 60 and ais_class = 'A' and length_m = 50 from public.vessels where mmsi = 999000004));
 
+-- Sources ------------------------------------------------------------------------------
+select public.ingest_ais(jsonb_build_array(
+  jsonb_build_object('mmsi', 999000005, 't', (select t from t0), 'lon', -122.7, 'lat', 48.3, 'sog', 6, 'cog', 90, 'source', 'openwaters:udp'),
+  jsonb_build_object('mmsi', 999000005, 't', (select t from t0) + 60, 'lon', -122.7, 'lat', 48.3, 'sog', 6, 'cog', 90, 'source', 'openwaters:aishub'),
+  jsonb_build_object('mmsi', 999000005, 't', (select t from t0) + 120, 'lon', -122.7, 'lat', 48.3, 'sog', 6, 'cog', 90)
+), '[]'::jsonb);
+insert into results (name, pass, detail)
+select 'the source is stored, AISHub is not, and a missing source is openwaters',
+  array_agg(source order by ts) = array['openwaters:udp', 'openwaters'], array_agg(source order by ts)::text
+from public.positions where mmsi = 999000005;
+
 -- Helper functions ---------------------------------------------------------------------
 insert into results (name, pass) values
   ('ais_type_excluded: tug/cargo/tanker/military/pilot yes',
@@ -118,6 +129,7 @@ insert into results (name, pass) values
   ('anonymous and signed-in roles cannot call the functions',
     not has_function_privilege('anon', 'public.ingest_ais(jsonb, jsonb)', 'execute')
     and not has_function_privilege('authenticated', 'public.ingest_ais(jsonb, jsonb)', 'execute')
+    and not has_function_privilege('anon', 'public.ais_source_excluded(text)', 'execute')
     and not has_function_privilege('anon', 'public.tracks_window(timestamptz, timestamptz)', 'execute')),
   ('row-level security is on for every whaleboat table',
     (select bool_and(relrowsecurity) from pg_class

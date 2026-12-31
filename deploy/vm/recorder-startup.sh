@@ -39,12 +39,18 @@ done
 gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "$REGISTRY"
 docker pull -q "$IMAGE"
 
+# Contact (URL or email address) for the AIS feed's User-Agent, kept in the VM's
+# metadata rather than in this repository. Optional until 2027-02-01.
+AIS_CONTACT=$(curl -sf -H 'Metadata-Flavor: Google' \
+  http://metadata.google.internal/computeMetadata/v1/instance/attributes/ais-contact || true)
+
 docker run -d --name recorder --restart=always \
   --memory=400m \
   -v "$SECRETS:/secrets:ro" \
   -e OPENWATERS_API_TOKEN_FILE=/secrets/OPENWATERS_API_TOKEN \
   -e SUPABASE_URL_FILE=/secrets/SUPABASE_URL \
   -e SUPABASE_SECRET_KEY_FILE=/secrets/SUPABASE_SECRET_KEY \
+  -e AIS_CONTACT="$AIS_CONTACT" \
   --log-driver=gcplogs --log-opt gcp-log-cmd=false \
   "$IMAGE"
 

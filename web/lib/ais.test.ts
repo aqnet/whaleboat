@@ -12,7 +12,7 @@ vi.mock("node:fs/promises", async (orig) => ({
 
 const { tracksFromText, loadWindow, WINDOW_ID, WINDOW_S } = await import("./ais");
 
-// --- AISStream message builders ----------------------------------------------
+// --- AIS message builders ----------------------------------------------
 
 const T0 = Date.UTC(2026, 8, 30, 17, 0, 0) / 1000; // 2026-09-30 17:00:00 UTC
 
@@ -65,6 +65,12 @@ describe("tracksFromText", () => {
     expect(clipper.whaleWatch).toMatchObject({ operator: "FRS Clipper", confirmed: true });
     const small = s.vessels.find((v) => v.mmsi === 338000001)!;
     expect(small).toMatchObject({ name: "SMALL BOAT", cls: "B", whaleWatch: null });
+  });
+
+  it("does not take the class from a rebuilt message", () => {
+    const rebuilt = JSON.stringify({ ...JSON.parse(position(5, T0, 48.1, -122.5)), Source: "openwaters:aishub", Synthesized: true });
+    expect(tracksFromText("f", ["f"], lines(rebuilt), null).vessels[0].cls).toBe("?");
+    expect(tracksFromText("f", ["f"], lines(position(5, T0 - 60, 48.1, -122.5, 8, "B"), rebuilt), null).vessels[0].cls).toBe("B");
   });
 
   it("parses the AIS timestamp and counts messages and position reports", () => {

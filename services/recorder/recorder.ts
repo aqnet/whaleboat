@@ -16,6 +16,8 @@
 //   AIS_BBOX   "south,west,north,east"; default is the puget-sound box plus
 //              the whale-watch box from scripts/ais-sample.ts
 //   PORT       if set (Cloud Run *service*), serves a health check on it
+//   AIS_CONTACT  URL or email address sent to Open Waters in the User-Agent.
+//              They refuse clients without one from 2027-02-01.
 //   OPENWATERS_URL   override the stream endpoint (tests)
 //   ACARTIA_URL     override the whale sightings feed (tests); "off" disables it
 //   ACARTIA_POLL_MS override the 15-minute poll interval (tests)
@@ -109,11 +111,13 @@ const AIS_TOKEN = await required("OPENWATERS_API_TOKEN");
 const SUPABASE_URL = await required("SUPABASE_URL");
 const SUPABASE_KEY = await required("SUPABASE_SECRET_KEY");
 const BBOX = parseBBox(process.env.AIS_BBOX);
+const AIS_CONTACT = process.env.AIS_CONTACT?.trim();
+const USER_AGENT = `ais-recorder/1.0${AIS_CONTACT ? ` (${AIS_CONTACT})` : ""}`;
 const ACARTIA_URL = process.env.ACARTIA_URL ?? "https://acartia.io/api/v1/sightings/current";
 
 // --- State --------------------------------------------------------------------
 
-type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null };
+type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null; source: string };
 type VesselRow = { mmsi: number; name: string | null; cls: "A" | "B" | null; ship_type: number | null; length_m: number | null };
 
 let pending: PositionRow[] = [];
@@ -124,15 +128,6 @@ let dirty = new Map<number, VesselRow>();
 const stats = { messages: 0, stored: 0, dropped: 0, writeErrors: 0, reconnects: 0, whaleSightings: 0, whaleErrors: 0 };
 let lastMessageAt = 0;
 let lastStoreOkAt = 0;
-
-// "2026-09-29 14:51:42.593229588 +0000 UTC" -> epoch seconds
-function parseAisTime(s: unknown): number | null {
-  if (typeof s !== "string") return null;
-  const m = s.match(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(\.\d+)?/);
-  if (!m) return null;
-  const ms = Date.parse(`${m[1]}T${m[2]}${(m[3] ?? "").slice(0, 4)}Z`);
-  return Number.isNaN(ms) ? null : ms / 1000;
-}
 
 function dimLength(d: { A?: number; B?: number } | undefined): number | null {
   const len = (d?.A ?? 0) + (d?.B ?? 0);
@@ -145,40 +140,48 @@ function vessel(mmsi: number): VesselRow {
   return v;
 }
 
+// One Open Waters event (https://openwaters.io/api/ais/#event). Which sources
+// may be stored is decided in the database, by ais_source_excluded().
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw feed JSON; fields are checked where used
-function handle(msg: any) {
-  const type: string = msg.MessageType;
-  const meta = msg.MetaData ?? {};
-  const mmsi: number = meta.MMSI;
-  if (!mmsi) return;
+function handle(ev: any) {
+  const type: string = ev.msg_type;
+  const mmsi: number = ev.mmsi;
+  // /v1 has no message-type filter: base stations, buoys etc. arrive too.
+  if (!mmsi || !MESSAGE_TYPES.includes(type)) return;
   const v = vessel(mmsi);
-  const metaName = typeof meta.ShipName === "string" ? meta.ShipName.trim() : "";
-  if (metaName) v.name ??= metaName;
-  const body = msg.Message?.[type] ?? {};
+  const body = ev.message ?? {};
+  // Messages rebuilt from a JSON source can use the Class A types for a Class B
+  // boat, so only messages heard over the air say which class it is.
+  const heard = !ev.synthesized;
 
   if (type === "PositionReport" || type === "StandardClassBPositionReport" || type === "ExtendedClassBPositionReport") {
-    v.cls = type === "PositionReport" ? "A" : "B";
-    if (typeof meta.latitude === "number" && typeof meta.longitude === "number") {
+    if (heard) v.cls = type === "PositionReport" ? "A" : "B";
+    const t = Date.parse(ev.time) / 1000;
+    // With position_at, lat/lon come from an earlier message, not this one.
+    if (typeof ev.lat === "number" && typeof ev.lon === "number" && !ev.position_at && Number.isFinite(t)) {
       pending.push({
         mmsi,
-        t: parseAisTime(meta.time_utc) ?? Date.now() / 1000,
-        lon: meta.longitude,
-        lat: meta.latitude,
+        t,
+        lon: ev.lon,
+        lat: ev.lat,
         sog: typeof body.Sog === "number" && body.Sog < 102.3 ? body.Sog : null,
         cog: typeof body.Cog === "number" && body.Cog < 360 ? body.Cog : null,
+        // The kind of source ("station", "udp", "aishub"...), without its id.
+        source: `openwaters:${String(ev.source ?? "unknown").split(":")[0]}`,
       });
     }
     if (type === "ExtendedClassBPositionReport") {
-      v.ship_type ??= body.Type || null;
-      v.length_m ??= dimLength(body.Dimension);
+      v.name = (body.Name ?? "").trim() || v.name;
+      v.ship_type = body.Type || v.ship_type;
+      v.length_m = dimLength(body.Dimension) ?? v.length_m;
     }
   } else if (type === "ShipStaticData") {
-    v.cls ??= "A";
+    if (heard) v.cls ??= "A";
     v.name = (body.Name ?? "").trim() || v.name;
     v.ship_type = body.Type || v.ship_type;
     v.length_m = dimLength(body.Dimension) ?? v.length_m;
   } else if (type === "StaticDataReport") {
-    v.cls ??= "B";
+    if (heard) v.cls ??= "B";
     if (body.ReportA?.Valid) v.name = (body.ReportA.Name ?? "").trim() || v.name;
     if (body.ReportB?.Valid) {
       v.ship_type = body.ReportB.ShipType || v.ship_type;
@@ -313,15 +316,19 @@ const decoder = new TextDecoder();
 
 function connect() {
   if (stopping) return;
-  const socket = new WebSocket(process.env.OPENWATERS_URL ?? "wss://ais.openwaters.io/v0/stream");
+  const socket = new WebSocket(process.env.OPENWATERS_URL ?? "wss://ais.openwaters.io/v1/stream", {
+    // Node's WebSocket takes headers; the DOM type doesn't know that.
+    headers: { authorization: `Bearer ${AIS_TOKEN}`, "user-agent": USER_AGENT },
+  } as unknown as string[]);
   socket.binaryType = "arraybuffer";
   ws = socket;
   lastAliveAt = startedAt = Date.now();
 
   socket.addEventListener("open", () => {
-    // /v0 is Open Waters' aisstream.io-compatible endpoint; it closes the
-    // socket if the subscription isn't sent within 3 s.
-    socket.send(JSON.stringify({ APIKey: AIS_TOKEN, BoundingBoxes: [BBOX], FilterMessageTypes: MESSAGE_TYPES }));
+    // The snapshot replays every vessel's last known state, which fills the gap
+    // a restart leaves. Repeats of stored positions are ignored by ingest_ais(),
+    // or by the web app when the replay has rounded their time to the second.
+    socket.send(JSON.stringify({ type: "subscribe", bbox: [BBOX.flat()], snapshot: true }));
     lastMessageAt = lastAliveAt = Date.now();
     log("INFO", "Connected to Open Waters", { bbox: BBOX });
   });
@@ -334,11 +341,12 @@ function connect() {
     } catch {
       return;
     }
-    if (msg.error) {
+    if (msg.type === "error") {
       log("ERROR", "Open Waters error", { error: msg.error });
       replace(socket, "Open Waters error; reconnecting");
       return;
     }
+    if (msg.type !== "event") return; // "welcome"
     stats.messages++;
     lastMessageAt = lastAliveAt = Date.now();
     handle(msg);
@@ -428,4 +436,5 @@ if (process.env.PORT) {
 }
 
 log("INFO", "Recorder starting", { bbox: BBOX });
+if (!AIS_CONTACT) log("WARNING", "AIS_CONTACT is not set; Open Waters refuses clients without a contact from 2027-02-01");
 connect();

@@ -68,26 +68,20 @@ The box is config-driven (`regions` table), so it can be widened later without a
 
 | Source | Role | Access | Latency | Cost | Notes |
 |---|---|---|---|---|---|
-| **Open Waters AIS** | Primary live feed (replaced AISStream.io, which shut down 2026-12-31) | WebSocket `wss://ais.openwaters.io/v0/stream`, token | Seconds | Free for non-commercial use | Community terrestrial receivers, no SLA. Personal token: 2 streams, 50 messages/s, 400 sq°. |
+| **Open Waters AIS** | Primary live feed (replaced AISStream.io, which shut down 2026-12-31) | WebSocket `wss://ais.openwaters.io/v1/stream`, token | Seconds | Free for non-commercial use | Community terrestrial receivers, no SLA. Personal token: 2 streams, 50 messages/s, 400 sq°. |
 | **Own receiver** (Phase 3) | Gap-fill and redundancy | RTL-SDR v4 or dAISy + AIS-catcher → UDP to the worker | ~0 | ~$200 one-time | Antenna height dominates range. A Camano site sees Saratoga Passage *or* Port Susan. |
 | **AISHub** (Phase 3) | Secondary feed | Requires contributing a receiver | Seconds–min | Free | Only once the receiver is running. |
 | **NOAA MarineCadastre** | Historical backfill (tracks and loiters) | Bulk daily national files | Months behind | Free | ⚠ VERIFY the current format (zipped CSV historically; possibly GeoParquet for newer years). Includes vessel type and length, which are used for registry discovery (§4.3). ⚠ VERIFY the sampling interval: older years were published downsampled to 1-minute fixes. If so, tune loiter thresholds on live data resampled to the same interval, so historical and live loiters stay comparable. |
 
-**Subscription** (AISStream's format, which `/v0` keeps):
+**Subscription** (token in the `Authorization` header):
 
 ```json
-{
-  "APIKey": "<token>",
-  "BoundingBoxes": [[[47.50, -122.65], [48.30, -122.20]]],
-  "FiltersShipMMSI": ["<registry MMSIs…>"],
-  "FilterMessageTypes": ["PositionReport", "StandardClassBPositionReport",
-                         "ExtendedClassBPositionReport", "ShipStaticData", "StaticDataReport"]
-}
+{ "type": "subscribe", "bbox": [[47.22, -123.6, 48.8, -122.15]], "snapshot": true }
 ```
 
-⚠ VERIFY `FiltersShipMMSI` naming and limits. Fallback: subscribe to the whole box and filter in the worker. Candidate discovery (§4.3) needs box-wide static data anyway.
+Boxes are `[south, west, north, east]`. There is no message-type filter, so the recorder drops what it doesn't need. Every event names its source and licence.
 
-**Class A vs Class B:** small passenger vessels often carry Class B transponders. Class B vessels send their static data (name, dimensions) in message 24 (`StaticDataReport`), not message 5. They also report far less often: every 30 s above 2 kn and **every 3 min below 2 kn**. A slow Class B boat therefore produces only 3–4 fixes in 10 min. Loiter detection (§7.2), the now-cast (§7.5) and the storage estimate (§6.1) account for this. Record `ais_class` for every vessel. ⚠ VERIFY the AISStream message-type names.
+**Class A vs Class B:** small passenger vessels often carry Class B transponders. Class B vessels send their static data (name, dimensions) in message 24 (`StaticDataReport`), not message 5. They also report far less often: every 30 s above 2 kn and **every 3 min below 2 kn**. A slow Class B boat therefore produces only 3–4 fixes in 10 min. Loiter detection (§7.2), the now-cast (§7.5) and the storage estimate (§6.1) account for this. Record `ais_class` for every vessel. Open Waters uses the same message-type names as AISStream did.
 
 ### 4.2 Whale sightings
 

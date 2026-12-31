@@ -2,7 +2,8 @@
 //
 //   node scripts/ais-sample.ts [--minutes 10] [--region puget-sound] [--rows 80] [--no-db]
 //
-// Reads OPENWATERS_API_TOKEN from .env.local. Writes every raw message to
+// Reads OPENWATERS_API_TOKEN (and optionally AIS_CONTACT, a URL or email address
+// for the User-Agent) from .env.local. Writes every message to
 // data/samples/ais-<region>-<timestamp>.jsonl and prints a per-vessel summary.
 // With SUPABASE_URL and SUPABASE_SECRET_KEY set, positions and vessel details
 // are also written to Supabase every few seconds
@@ -112,7 +113,7 @@ const SUPABASE_URL = USE_DB ? envVar("SUPABASE_URL") : undefined;
 const SUPABASE_KEY = USE_DB ? envVar("SUPABASE_SECRET_KEY") : undefined;
 const FLUSH_MS = 5_000;
 
-type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null };
+type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null; source: string };
 let pendingPositions: PositionRow[] = [];
 const dirtyVessels = new Set<number>();
 let stored = 0;
@@ -155,6 +156,24 @@ async function flush() {
   }
 }
 
+// Open Waters event -> the message shape of the original samples, which
+// web/lib/ais.ts and scripts/ais-backfill.ts read, plus where it came from.
+function toSample(ev: any) {
+  return {
+    MessageType: ev.msg_type,
+    MetaData: {
+      MMSI: ev.mmsi,
+      // With position_at, lat/lon come from an earlier message: leave them out.
+      ...(ev.position_at ? {} : { latitude: ev.lat, longitude: ev.lon }),
+      time_utc: String(ev.time).replace("T", " ").replace("Z", " +0000 UTC"),
+    },
+    Message: { [ev.msg_type]: ev.message },
+    Source: `openwaters:${String(ev.source ?? "unknown").split(":")[0]}`,
+    License: ev.license,
+    ...(ev.synthesized ? { Synthesized: true } : {}),
+  };
+}
+
 function handle(msg: any, now: number) {
   const type: string = msg.MessageType;
   typeCounts[type] = (typeCounts[type] ?? 0) + 1;
@@ -168,7 +187,8 @@ function handle(msg: any, now: number) {
   const body = msg.Message?.[type] ?? {};
 
   if (type === "PositionReport" || type === "StandardClassBPositionReport" || type === "ExtendedClassBPositionReport") {
-    v.cls = type === "PositionReport" ? "A" : "B";
+    // Rebuilt messages can use the Class A types for a Class B boat.
+    if (!msg.Synthesized) v.cls = type === "PositionReport" ? "A" : "B";
     v.fixes++;
     if (!v.firstAt) v.firstAt = now;
     v.lastAt = now;
@@ -176,8 +196,8 @@ function handle(msg: any, now: number) {
       v.sogMin = Math.min(v.sogMin, body.Sog);
       v.sogMax = Math.max(v.sogMax, body.Sog);
     }
-    v.lastLat = meta.latitude;
-    v.lastLon = meta.longitude;
+    v.lastLat = meta.latitude ?? v.lastLat;
+    v.lastLon = meta.longitude ?? v.lastLon;
     if (typeof meta.latitude === "number") recordCoverage(meta.latitude, meta.longitude, mmsi, body.Sog);
     if (typeof meta.latitude === "number" && typeof meta.longitude === "number") {
       pendingPositions.push({
@@ -187,6 +207,7 @@ function handle(msg: any, now: number) {
         lat: meta.latitude,
         sog: typeof body.Sog === "number" && body.Sog < 102.3 ? body.Sog : null,
         cog: typeof body.Cog === "number" && body.Cog < 360 ? body.Cog : null,
+        source: msg.Source,
       });
     }
     if (type === "ExtendedClassBPositionReport") {
@@ -194,12 +215,12 @@ function handle(msg: any, now: number) {
       v.lengthM ??= dimLength(body.Dimension);
     }
   } else if (type === "ShipStaticData") {
-    v.cls ??= "A";
+    if (!msg.Synthesized) v.cls ??= "A";
     v.name = (body.Name ?? "").trim() || v.name;
     v.shipType = body.Type ?? v.shipType;
     v.lengthM = dimLength(body.Dimension) ?? v.lengthM;
   } else if (type === "StaticDataReport") {
-    v.cls ??= "B";
+    if (!msg.Synthesized) v.cls ??= "B";
     if (body.ReportA?.Valid) v.name = (body.ReportA.Name ?? "").trim() || v.name;
     if (body.ReportB?.Valid) {
       v.shipType = body.ReportB.ShipType ?? v.shipType;
@@ -282,7 +303,11 @@ const decoder = new TextDecoder();
 console.log(`Sampling ${region.name} for ${minutes} min → ${outPath}`);
 console.log(SUPABASE_URL && SUPABASE_KEY ? "Also writing to Supabase." : "Supabase not configured; writing the local file only.");
 const flusher = setInterval(flush, FLUSH_MS);
-const ws = new WebSocket("wss://ais.openwaters.io/v0/stream");
+const contact = envVar("AIS_CONTACT");
+// Node's WebSocket takes headers; the DOM type doesn't know that.
+const ws = new WebSocket("wss://ais.openwaters.io/v1/stream", {
+  headers: { authorization: `Bearer ${key}`, "user-agent": `ais-sampler/1.0${contact ? ` (${contact})` : ""}` },
+} as any);
 ws.binaryType = "arraybuffer";
 
 let finished = false;
@@ -303,8 +328,7 @@ function finish(code = 0) {
 }
 
 ws.addEventListener("open", () => {
-  // The server closes the socket if the subscription isn't sent within 3 s.
-  ws.send(JSON.stringify({ APIKey: key, BoundingBoxes: [region.bbox], FilterMessageTypes: MESSAGE_TYPES }));
+  ws.send(JSON.stringify({ type: "subscribe", bbox: [region.bbox.flat()] }));
   console.log("Connected, subscribed.");
 });
 
@@ -312,12 +336,14 @@ ws.addEventListener("message", (ev) => {
   const text = typeof ev.data === "string" ? ev.data : decoder.decode(ev.data as ArrayBuffer);
   let msg: any;
   try { msg = JSON.parse(text); } catch { return; }
-  if (msg.error) {
+  if (msg.type === "error") {
     console.error("Open Waters error:", msg.error);
     finish(1);
     return;
   }
-  if (msg.MessageType === "SubscriptionConfirmation") return; // not AIS traffic
+  // Skip the welcome frame, and base stations, buoys etc. (/v1 has no type filter).
+  if (msg.type !== "event" || !MESSAGE_TYPES.includes(msg.msg_type)) return;
+  msg = toSample(msg);
   const now = Date.now();
   total++;
   out.write(JSON.stringify({ received_at: new Date(now).toISOString(), ...msg }) + "\n");

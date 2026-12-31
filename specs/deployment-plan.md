@@ -86,6 +86,7 @@ Measured on the first morning: ~11k positions/hour, ~80% from boats that weren't
 - **Types never stored:** tugs/towing, cargo, tankers, military, pilot/SAR/law enforcement and similar service craft (`ais_type_excluded()`). Kept: passenger, fishing, sailing, pleasure craft, and vessels whose type isn't known yet.
 - **Stationary thinning:** a boat under 0.5 kn is stored at most once every 15 minutes.
 - **Retention:** 48 h for everything; 30 days for passenger types (60–69) and the named whale-watch boats (`keeps_30_days()`; keep its name list in step with `web/lib/whaleWatch.ts`).
+- **Source:** each position records where Open Waters got it (`openwaters:station`, `openwaters:udp`...). AISHub positions are not stored (`ais_source_excluded()`): its terms forbid passing positions on from 2027-01-01.
 - The `geom` column was dropped until PostGIS queries need it.
 
 ### 3.4 Alerting
@@ -173,6 +174,20 @@ gcloud compute instances create whaleboat-vm --zone=us-west1-a --machine-type=e2
   --metadata-from-file=startup-script=deploy/vm/recorder-startup.sh --metadata=enable-oslogin=TRUE
 ```
 Check: a "Connected to Open Waters" entry in log `gcplogs-docker-driver` within ~3 min, and rows arriving in `positions`.
+
+**Switching an existing VM from AISStream to Open Waters.** In this order: the startup script stops at a secret it can't read, and then no recorder runs.
+```bash
+# 1. Apply db/migrations/20261231*.sql to Supabase.
+# 2. Create the secret, then let the recorder's account read it.
+bash scripts/gcp-secrets.sh
+gcloud secrets add-iam-policy-binding openwaters-api-token --member=serviceAccount:$REC --role=roles/secretmanager.secretAccessor
+# 3. Build the new image (the gcloud builds submit command above).
+# 4. New startup script, and the contact Open Waters requires from 2027-02-01 (a URL or email address).
+gcloud compute instances add-metadata whaleboat-vm --zone=us-west1-a \
+  --metadata=ais-contact=<url-or-email> --metadata-from-file=startup-script=deploy/vm/recorder-startup.sh
+gcloud compute instances reset whaleboat-vm --zone=us-west1-a
+# 5. Redeploy the web app (Phase 4) for the map credit.
+```
 
 ### Phase 4: Web
 ```bash

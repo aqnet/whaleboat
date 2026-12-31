@@ -36,6 +36,7 @@ class Stub {
   port = 0;
   sockets: Duplex[] = [];
   subscriptions: Record<string, unknown>[] = [];
+  upgradeHeaders: IncomingMessage["headers"][] = [];
   batches: Batch[] = [];
   failNextWrites = 0;
   /** Upgrades to answer with a 503 instead of 101, like AISStream (the previous feed) did on 2026-10-07. */
@@ -83,6 +84,7 @@ class Stub {
 
   private upgrade(req: IncomingMessage, socket: Duplex) {
     this.upgradeAttempts++;
+    this.upgradeHeaders.push(req.headers);
     socket.on("error", () => {});
     if (this.refuseUpgrades > 0) {
       this.refuseUpgrades--;
@@ -126,17 +128,16 @@ function unmask(frame: Buffer): string {
 
 // --- AIS messages --------------------------------------------------------------
 
-const position = (mmsi: number, sec: number, sog: number, name = "") => ({
-  MessageType: "PositionReport",
-  MetaData: { MMSI: mmsi, ShipName: name, latitude: 48.1, longitude: -122.5, time_utc: `2026-09-30 17:00:${String(sec).padStart(2, "0")}.123456789 +0000 UTC` },
-  Message: { PositionReport: { Sog: sog, Cog: 90 } },
+// Shaped like Open Waters /v1/stream events.
+const event = (mmsi: number, msg_type: string, message: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+  type: "event", time: "2026-09-30T17:00:00Z", source: "station:ed25519:abc", mmsi, msg_type, lat: 48.1, lon: -122.5, message, synthesized: false, ...extra,
 });
 
-const staticData = (mmsi: number, name: string, type: number) => ({
-  MessageType: "ShipStaticData",
-  MetaData: { MMSI: mmsi, ShipName: name },
-  Message: { ShipStaticData: { Name: `${name}  `, Type: type, Dimension: { A: 20, B: 11 } } },
-});
+const position = (mmsi: number, sec: number, sog: number, extra: Record<string, unknown> = {}) =>
+  event(mmsi, "PositionReport", { Sog: sog, Cog: 90 }, { time: `2026-09-30T17:00:${String(sec).padStart(2, "0")}.123456789Z`, ...extra });
+
+const staticData = (mmsi: number, name: string, type: number, extra: Record<string, unknown> = {}) =>
+  event(mmsi, "ShipStaticData", { Name: `${name}  `, Type: type, Dimension: { A: 20, B: 11 } }, extra);
 
 // Shaped like https://acartia.io/api/v1/sightings/current.
 const ACARTIA_ROWS: Record<string, unknown>[] = [
@@ -195,6 +196,7 @@ describe("recorder", () => {
       ACARTIA_URL: `http://127.0.0.1:${stub.port}/acartia`,
       ACARTIA_POLL_MS: "1000",
       AIS_BBOX: "47.2,-123.6,48.8,-122.1",
+      AIS_CONTACT: "https://example.org",
       PORT: String(healthPort),
     });
     await until(() => stub.subscriptions.length === 1, 5000, "the subscription");
@@ -205,12 +207,10 @@ describe("recorder", () => {
     stub.stop();
   });
 
-  it("subscribes with the API key, bounding box and message types", () => {
-    const sub = stub.subscriptions[0] as { APIKey: string; BoundingBoxes: number[][][]; FilterMessageTypes: string[] };
-    assert.equal(sub.APIKey, "test-ais-key"); // read from the file, trailing newline trimmed
-    assert.deepEqual(sub.BoundingBoxes, [[[47.2, -123.6], [48.8, -122.1]]]);
-    assert.ok(sub.FilterMessageTypes.includes("PositionReport"));
-    assert.ok(sub.FilterMessageTypes.includes("StaticDataReport"));
+  it("sends the token and contact as headers and subscribes to the bounding box", () => {
+    assert.equal(stub.upgradeHeaders[0].authorization, "Bearer test-ais-key"); // read from the file, trailing newline trimmed
+    assert.equal(stub.upgradeHeaders[0]["user-agent"], "ais-recorder/1.0 (https://example.org)");
+    assert.deepEqual(stub.subscriptions[0], { type: "subscribe", bbox: [[47.2, -123.6, 48.8, -122.1]], snapshot: true });
   });
 
   it("retries a failed write and stores the batch once the database recovers", { timeout: 20_000 }, async () => {
@@ -221,11 +221,29 @@ describe("recorder", () => {
     await until(() => stub.positions().length >= 2, 15_000, "the retried batch");
     assert.equal(stub.batches[0].apikey, "test-secret");
     const [p1, p2] = stub.positions();
-    assert.deepEqual(p1, { mmsi: 368457860, t: Date.UTC(2026, 8, 30, 17, 0, 1, 123) / 1000, lon: -122.5, lat: 48.1, sog: 12.5, cog: 90 });
+    assert.deepEqual(p1, { mmsi: 368457860, t: Date.UTC(2026, 8, 30, 17, 0, 1, 123) / 1000, lon: -122.5, lat: 48.1, sog: 12.5, cog: 90, source: "openwaters:station" });
     assert.equal(p2.sog, null);
     const vessel = stub.batches.flatMap((b) => b.p_vessels).find((v) => v.mmsi === 368457860);
     assert.deepEqual(vessel, { mmsi: 368457860, name: "EMERALD CLIPPER", cls: "A", ship_type: 60, length_m: 31 });
     assert.ok(rec.logs.some((l) => l.severity === "ERROR" && l.message === "Supabase write failed"));
+  });
+
+  it("keeps only vessel messages and trusts only received ones for the class", { timeout: 15_000 }, async () => {
+    stub.send({ type: "welcome", role: "personal" });
+    stub.send(event(3669999, "BaseStationReport", {}));
+    stub.send(position(338000010, 5, 3, { position_at: "2026-09-30T16:00:00Z" })); // carries an old position
+    stub.send(staticData(338000011, "REBUILT", 37, { synthesized: true, source: "aishub" }));
+    stub.send(position(338000011, 6, 3, { synthesized: true, source: "aishub" }));
+    stub.send(event(338000012, "StandardClassBPositionReport", { Sog: 4, Cog: 360 }, { source: "udp:dc4f" }));
+    await until(() => stub.positions().some((p) => p.mmsi === 338000012), 10_000, "the batch");
+    const vessels = stub.batches.flatMap((b) => b.p_vessels);
+    assert.ok(!vessels.some((v) => v.mmsi === 3669999));
+    assert.ok(!stub.positions().some((p) => p.mmsi === 338000010));
+    assert.deepEqual(vessels.find((v) => v.mmsi === 338000011), { mmsi: 338000011, name: "REBUILT", cls: null, ship_type: 37, length_m: 31 });
+    assert.equal(stub.positions().find((p) => p.mmsi === 338000011)!.source, "openwaters:aishub");
+    const classB = stub.positions().find((p) => p.mmsi === 338000012)!;
+    assert.deepEqual([classB.source, classB.cog], ["openwaters:udp", null]);
+    assert.equal(vessels.find((v) => v.mmsi === 338000012)!.cls, "B");
   });
 
   it("stores whale sightings from the feed, PNW only", { timeout: 10_000 }, async () => {
@@ -279,7 +297,7 @@ describe("recorder", () => {
 
   it("flushes what it holds and exits cleanly on SIGTERM", { timeout: 10_000 }, async () => {
     const before = stub.positions().length;
-    stub.send(position(338000001, 30, 4, "LATE ARRIVAL"));
+    stub.send(position(338000001, 30, 4));
     await sleep(300); // received, not yet flushed
     rec.child.kill("SIGTERM");
     assert.equal(await rec.exited, 0);
@@ -319,6 +337,13 @@ describe("recorder recovery", () => {
     stub.sockets.at(-1)!.destroy();
     await until(() => connected() === 2, 15_000, "a connection after two refusals");
     assert.equal(stub.refuseUpgrades, 0);
+  });
+
+  it("reconnects after an error frame", { timeout: 15_000 }, async () => {
+    const before = connected();
+    stub.send({ type: "error", error: "bbox not allowed for this key" });
+    await until(() => connected() === before + 1, 10_000, "a connection after an error frame");
+    assert.ok(rec.logs.some((l) => l.message === "Open Waters error" && l.error === "bbox not allowed for this key"));
   });
 
   it("abandons a handshake that never completes", { timeout: 20_000 }, async () => {
