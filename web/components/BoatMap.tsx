@@ -69,6 +69,9 @@ const AIS_CREDIT =
   'Vessels: <a href="https://openwaters.io/ais/faq/license/" target="_blank" rel="noreferrer">Open Waters AIS</a>' +
   ' (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL</a>)';
 
+// Shown in the panel. Open Waters also needs a way to reach us through the site.
+const CONTACT_EMAIL = "anderquach@gmail.com";
+
 const NOAA_WMS =
   "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/NOAAChartDisplay/MapServer/exts/MaritimeChartService/WMSServer" +
   "?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=0,1,2,3,4,5,6,7&STYLES=&CRS=EPSG:3857" +
@@ -791,6 +794,14 @@ export default function BoatMap() {
               </button>
             )}
           </div>
+        )}
+
+        {panelOpen && (
+          <footer className={`shrink-0 border-t border-current/10 px-4 py-2 text-xs ${secondary}`}>
+            <a href={`mailto:${CONTACT_EMAIL}`} className="underline">
+              Contact
+            </a>
+          </footer>
         )}
       </div>
     </div>
