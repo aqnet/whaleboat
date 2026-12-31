@@ -1,5 +1,5 @@
 // Server-only settings. Secrets live in the repo-root .env.local, shared with
-// scripts/ (AISStream, Supabase). Next only loads web/.env*, so read the root
+// scripts/ (Open Waters, Supabase). Next only loads web/.env*, so read the root
 // file here. Real environment variables win, as they do in production.
 
 import { readFileSync } from "node:fs";

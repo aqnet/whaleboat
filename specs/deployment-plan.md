@@ -25,22 +25,22 @@ GCP project (region us-west1)                        Supabase project
 │                                                    ▲
 ├─ Compute Engine e2-micro "whaleboat-vm"  (free tier) │
 │    Docker: recorder container, always on           │
-│    AISStream WebSocket → batches every 5 s   ──────┘
+│    Open Waters WebSocket → batches every 5 s ──────┘
 │
 ├─ Cloud Run Jobs + Cloud Scheduler   (later: trips, encounters, hotspots)
 ├─ Artifact Registry                  container images
-├─ Secret Manager                     AISStream key, Supabase URL + secret key
+├─ Secret Manager                     Open Waters token, Supabase URL + secret key
 └─ Cloud Logging / Monitoring         recorder heartbeat → alert email
 ```
 
-**Data flow:** AISStream → recorder → `ingest_ais()` → Supabase → `tracks_window()` → web API → browser. The browser never talks to Supabase or AISStream directly, and no key reaches it.
+**Data flow:** Open Waters → recorder → `ingest_ais()` → Supabase → `tracks_window()` → web API → browser. The browser never talks to Supabase or Open Waters directly, and no key reaches it.
 
 ### 1.1 Key decisions
 
 | Decision | Choice | Why |
 |---|---|---|
 | Web app | **Cloud Run service**, request-based billing, min instances 0 | Keeps the API routes (no static export). Scales to zero, so casual traffic should fit the free tier. |
-| Always-on ingest | **Free-tier e2-micro VM** running the recorder container | AISStream is a push-only WebSocket with no history, so something must hold the connection all day. On Cloud Run that costs ≈ $45–50/mo (it ran there on 2026-09-30 for two hours); the e2-micro is free. Same image either way: the recorder still works as a Cloud Run service or worker pool if the VM ever becomes the problem. |
+| Always-on ingest | **Free-tier e2-micro VM** running the recorder container | The AIS feed is a push-only WebSocket, so something must hold the connection all day. On Cloud Run that costs ≈ $45–50/mo (it ran there on 2026-09-30 for two hours); the e2-micro is free. Same image either way: the recorder still works as a Cloud Run service or worker pool if the VM ever becomes the problem. |
 | Database | **Supabase Postgres** | Cloud Run containers have no durable disk, so state has to live elsewhere. Already provisioned, with PostGIS and pg_cron. |
 | Writes | One RPC per batch (`ingest_ais`) | Merges vessel details and ignores duplicate positions in a single round trip. |
 | Reads | One RPC per view (`tracks_window`) | Returns the whole window as one JSON value, so PostgREST's row limit doesn't truncate it. |
@@ -90,7 +90,7 @@ Measured on the first morning: ~11k positions/hour, ~80% from boats that weren't
 
 ### 3.4 Alerting
 - A **log-based metric** counting the recorder's `heartbeat` entries, and an **alert policy** that emails when none arrive for 15 min.
-- A second policy on `severity>=ERROR` from the recorder (failed Supabase writes, AISStream errors).
+- A second policy on `severity>=ERROR` from the recorder (failed Supabase writes, Open Waters errors).
 
 ### 3.5 Jobs (not built yet)
 Trips, loiters, encounters and hotspots (spec §7) will run as **Cloud Run Jobs** on **Cloud Scheduler**, reading and writing Supabase.
@@ -125,7 +125,7 @@ gcloud billing budgets create --billing-account=<billing> --display-name="whaleb
 ### Phase 1: Secrets and service accounts
 ```bash
 # Paste each value on stdin, then Ctrl-D. Never put secrets on the command line.
-for s in aisstream-api-key supabase-url supabase-secret-key; do
+for s in openwaters-api-token supabase-url supabase-secret-key; do
   gcloud secrets create $s --replication-policy=user-managed --locations=us-west1
   gcloud secrets versions add $s --data-file=-
 done
@@ -138,7 +138,7 @@ REC=whaleboat-recorder@<project>.iam.gserviceaccount.com
 for s in supabase-url supabase-secret-key; do
   gcloud secrets add-iam-policy-binding $s --member=serviceAccount:$WEB --role=roles/secretmanager.secretAccessor
 done
-for s in aisstream-api-key supabase-url supabase-secret-key; do
+for s in openwaters-api-token supabase-url supabase-secret-key; do
   gcloud secrets add-iam-policy-binding $s --member=serviceAccount:$REC --role=roles/secretmanager.secretAccessor
 done
 ```
@@ -172,7 +172,7 @@ gcloud compute instances create whaleboat-vm --zone=us-west1-a --machine-type=e2
   --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
   --metadata-from-file=startup-script=deploy/vm/recorder-startup.sh --metadata=enable-oslogin=TRUE
 ```
-Check: a "Connected to AISStream" entry in log `gcplogs-docker-driver` within ~3 min, and rows arriving in `positions`.
+Check: a "Connected to Open Waters" entry in log `gcplogs-docker-driver` within ~3 min, and rows arriving in `positions`.
 
 ### Phase 4: Web
 ```bash
@@ -215,7 +215,7 @@ Create the log-based metric and the two alert policies in §3.4 (console: Loggin
 | Item | Status |
 |---|---|
 | `db/migrations/*_ais_positions.sql`, `*_sighting_logs.sql` | Done, applied 2026-09-30 |
-| `services/recorder/` (service + Dockerfile) | Done. Container tested against stand-in AIS and database servers: reconnect, retry and storage all worked. **Not yet run against the real AISStream and Supabase.** |
+| `services/recorder/` (service + Dockerfile) | Done. Container tested against stand-in AIS and database servers: reconnect, retry and storage all worked. **Not yet run against the real feed and Supabase.** |
 | `web/Dockerfile`, standalone output | Done. Image builds (arm64 locally; Cloud Build produces amd64) and serves the page, static files and API routes. **Not yet run with real Supabase credentials.** |
 | Web reads the 48 h window from Supabase | Done, with a local-file fallback for development |
 | Sightings snapshot in Supabase | Done |
@@ -231,7 +231,7 @@ Create the log-based metric and the two alert policies in §3.4 (console: Loggin
 1. **Supabase storage.** The rules in §3.3 are meant to keep `positions` well under the free tier's 500 MB, but the steady-state size is a projection. **Measure after two full days** (`select pg_total_relation_size('positions')`), once the 48 h window has filled. Further levers: a longer thinning interval, excluding more types, or a smaller region.
 2. **Recorder VM.** Free-tier limits (one e2-micro per billing account, 30 GB standard disk, 720 free external-IP hours) are Google's to change; the $20 budget alert is the early warning. The VM needs occasional care: Debian security updates (enable `unattended-upgrades`) and a reboot now and then.
 3. **Shared Supabase project.** The project also holds another app's (empty) tables. Move Whaleboat to its own project before a public launch.
-4. **AISStream reliability and coverage.** No SLA, and the 2026-09-29 sample showed little reception in Saratoga Passage and Port Susan. Hosting doesn't fix that; the Camano receiver (spec Phase 3) does.
+4. **Feed reliability and coverage.** AISStream, the original feed, shut down on 2026-12-31; the last position it delivered to us was on 2026-12-23. Open Waters replaces it, without an SLA on the free tier (non-commercial use only). Reception in Saratoga Passage and Port Susan is still poor. Hosting doesn't fix that; the Camano receiver (spec Phase 3) does.
 5. **One recorder instance, one region.** A crash or redeploy leaves a short gap. Acceptable for now; Cloud Run restarts it.
-6. **Terms of use.** Confirm AISStream allows public redistribution (spec §13.6), and credit NOAA for the depth data with a "not for navigation" note.
+6. **Terms of use.** Follow Open Waters' per-source terms (https://openwaters.io/ais/faq/license/; spec §13.6), credit it on the map, and credit NOAA for the depth data with a "not for navigation" note.
 7. **Spec drift.** `whaleboat.md` still describes Fly.io, Vercel and registry-only storage. It should be updated to v0.5 to match this plan.

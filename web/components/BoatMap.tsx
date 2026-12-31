@@ -64,6 +64,11 @@ const DEPTH_FILL = [
 // Draw right above the basemap's own water, so land use, roads and labels stay on top.
 const DEPTH_BEFORE = "landcover_ice_shelf";
 
+// Required by Open Waters' data terms (https://openwaters.io/ais/faq/license/).
+const AIS_CREDIT =
+  'Vessels: <a href="https://openwaters.io/ais/faq/license/" target="_blank" rel="noreferrer">Open Waters AIS</a>' +
+  ' (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL</a>)';
+
 const NOAA_WMS =
   "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/NOAAChartDisplay/MapServer/exts/MaritimeChartService/WMSServer" +
   "?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=0,1,2,3,4,5,6,7&STYLES=&CRS=EPSG:3857" +
@@ -538,6 +543,7 @@ export default function BoatMap() {
           attachDeck(e.target);
           attachLocate(e.target);
         }}
+        attributionControl={{ customAttribution: AIS_CREDIT }}
         onStyleData={(e) => setDepthAnchorReady(Boolean(e.target.getLayer(DEPTH_BEFORE)))}
       >
         {basemap === "depth" && depthAnchorReady && (

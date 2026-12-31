@@ -1,4 +1,4 @@
-// Long-running AIS recorder: AISStream WebSocket -> Supabase. It also polls
+// Long-running AIS recorder: Open Waters WebSocket -> Supabase. It also polls
 // Acartia's whale sightings feed into `whale_sightings`, so reports are kept
 // even when nobody has the map open (the feed only covers ~7 days).
 //
@@ -11,12 +11,12 @@
 //   node services/recorder/recorder.ts
 //
 // Environment:
-//   AISSTREAM_API_KEY, SUPABASE_URL, SUPABASE_SECRET_KEY   required; or
+//   OPENWATERS_API_TOKEN, SUPABASE_URL, SUPABASE_SECRET_KEY   required; or
 //              *_FILE variants pointing at files that hold the values
 //   AIS_BBOX   "south,west,north,east"; default is the puget-sound box plus
 //              the whale-watch box from scripts/ais-sample.ts
 //   PORT       if set (Cloud Run *service*), serves a health check on it
-//   AISSTREAM_URL   override the stream endpoint (tests)
+//   OPENWATERS_URL   override the stream endpoint (tests)
 //   ACARTIA_URL     override the whale sightings feed (tests); "off" disables it
 //   ACARTIA_POLL_MS override the 15-minute poll interval (tests)
 //   AIS_STALE_MS    override the 3-minute silence limit (tests)
@@ -44,7 +44,7 @@ const MESSAGE_TYPES = [
 
 const FLUSH_MS = 5_000;
 const HEARTBEAT_MS = 5 * 60_000;
-// AISStream can go quiet without closing the socket. Traffic in this box never
+// The feed can go quiet without closing the socket. Traffic in this box never
 // stops for this long, so silence means the connection is dead.
 const STALE_MS = Number(process.env.AIS_STALE_MS) || 3 * 60_000;
 const BACKOFF_MIN_MS = 1_000;
@@ -105,7 +105,7 @@ function parseBBox(s: string | undefined): BBox {
   return [[south, west], [north, east]];
 }
 
-const AIS_KEY = await required("AISSTREAM_API_KEY");
+const AIS_TOKEN = await required("OPENWATERS_API_TOKEN");
 const SUPABASE_URL = await required("SUPABASE_URL");
 const SUPABASE_KEY = await required("SUPABASE_SECRET_KEY");
 const BBOX = parseBBox(process.env.AIS_BBOX);
@@ -145,7 +145,7 @@ function vessel(mmsi: number): VesselRow {
   return v;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw AISStream JSON; fields are checked where used
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw feed JSON; fields are checked where used
 function handle(msg: any) {
   const type: string = msg.MessageType;
   const meta = msg.MetaData ?? {};
@@ -300,7 +300,7 @@ async function pollWhales() {
   }
 }
 
-// --- AISStream ------------------------------------------------------------------
+// --- Open Waters ------------------------------------------------------------------
 
 let ws: WebSocket | null = null;
 let backoff = BACKOFF_MIN_MS;
@@ -313,16 +313,17 @@ const decoder = new TextDecoder();
 
 function connect() {
   if (stopping) return;
-  const socket = new WebSocket(process.env.AISSTREAM_URL ?? "wss://stream.aisstream.io/v0/stream");
+  const socket = new WebSocket(process.env.OPENWATERS_URL ?? "wss://ais.openwaters.io/v0/stream");
   socket.binaryType = "arraybuffer";
   ws = socket;
   lastAliveAt = startedAt = Date.now();
 
   socket.addEventListener("open", () => {
-    // AISStream closes the socket if the subscription isn't sent within 3 s.
-    socket.send(JSON.stringify({ APIKey: AIS_KEY, BoundingBoxes: [BBOX], FilterMessageTypes: MESSAGE_TYPES }));
+    // /v0 is Open Waters' aisstream.io-compatible endpoint; it closes the
+    // socket if the subscription isn't sent within 3 s.
+    socket.send(JSON.stringify({ APIKey: AIS_TOKEN, BoundingBoxes: [BBOX], FilterMessageTypes: MESSAGE_TYPES }));
     lastMessageAt = lastAliveAt = Date.now();
-    log("INFO", "Connected to AISStream", { bbox: BBOX });
+    log("INFO", "Connected to Open Waters", { bbox: BBOX });
   });
 
   socket.addEventListener("message", (ev) => {
@@ -334,8 +335,8 @@ function connect() {
       return;
     }
     if (msg.error) {
-      log("ERROR", "AISStream error", { error: msg.error });
-      replace(socket, "AISStream error; reconnecting");
+      log("ERROR", "Open Waters error", { error: msg.error });
+      replace(socket, "Open Waters error; reconnecting");
       return;
     }
     stats.messages++;
@@ -348,11 +349,11 @@ function connect() {
   // an error replaces the socket by itself.
   socket.addEventListener("error", (ev) => {
     log("WARNING", "WebSocket error", { error: (ev as ErrorEvent).message ?? ev.type });
-    replace(socket, "AISStream socket failed; reconnecting");
+    replace(socket, "Open Waters socket failed; reconnecting");
   });
 
   socket.addEventListener("close", (ev) => {
-    replace(socket, "AISStream socket closed; reconnecting", { code: ev.code, reason: ev.reason });
+    replace(socket, "Open Waters socket closed; reconnecting", { code: ev.code, reason: ev.reason });
   });
 }
 
@@ -381,7 +382,7 @@ setInterval(flush, FLUSH_MS);
 setInterval(() => {
   if (ws && Date.now() - lastAliveAt > STALE_MS) {
     log("WARNING", "No AIS messages recently; forcing a reconnect", { quiet_s: Math.round((Date.now() - lastAliveAt) / 1000) });
-    replace(ws, "Stale AISStream socket replaced; reconnecting");
+    replace(ws, "Stale Open Waters socket replaced; reconnecting");
   }
 }, Math.min(30_000, STALE_MS / 2));
 

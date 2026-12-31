@@ -1,8 +1,8 @@
-// Sample AIS traffic from AISStream for a bounding box and summarize it.
+// Sample AIS traffic from Open Waters for a bounding box and summarize it.
 //
 //   node scripts/ais-sample.ts [--minutes 10] [--region puget-sound] [--rows 80] [--no-db]
 //
-// Reads AISSTREAM_API_KEY from .env.local. Writes every raw message to
+// Reads OPENWATERS_API_TOKEN from .env.local. Writes every raw message to
 // data/samples/ais-<region>-<timestamp>.jsonl and prints a per-vessel summary.
 // With SUPABASE_URL and SUPABASE_SECRET_KEY set, positions and vessel details
 // are also written to Supabase every few seconds
@@ -56,9 +56,9 @@ function envVar(name: string): string | undefined {
 }
 
 function loadKey(): string {
-  const key = envVar("AISSTREAM_API_KEY");
+  const key = envVar("OPENWATERS_API_TOKEN");
   if (key) return key;
-  console.error("Missing AISSTREAM_API_KEY. Add it to .env.local (get one at https://aisstream.io/apikeys).");
+  console.error("Missing OPENWATERS_API_TOKEN. Add it to .env.local (get one at https://openwaters.io/account/ais/tokens).");
   process.exit(1);
 }
 
@@ -282,7 +282,7 @@ const decoder = new TextDecoder();
 console.log(`Sampling ${region.name} for ${minutes} min → ${outPath}`);
 console.log(SUPABASE_URL && SUPABASE_KEY ? "Also writing to Supabase." : "Supabase not configured; writing the local file only.");
 const flusher = setInterval(flush, FLUSH_MS);
-const ws = new WebSocket("wss://stream.aisstream.io/v0/stream");
+const ws = new WebSocket("wss://ais.openwaters.io/v0/stream");
 ws.binaryType = "arraybuffer";
 
 let finished = false;
@@ -303,7 +303,7 @@ function finish(code = 0) {
 }
 
 ws.addEventListener("open", () => {
-  // AISStream closes the socket if the subscription isn't sent within 3 s.
+  // The server closes the socket if the subscription isn't sent within 3 s.
   ws.send(JSON.stringify({ APIKey: key, BoundingBoxes: [region.bbox], FilterMessageTypes: MESSAGE_TYPES }));
   console.log("Connected, subscribed.");
 });
@@ -313,10 +313,11 @@ ws.addEventListener("message", (ev) => {
   let msg: any;
   try { msg = JSON.parse(text); } catch { return; }
   if (msg.error) {
-    console.error("AISStream error:", msg.error);
+    console.error("Open Waters error:", msg.error);
     finish(1);
     return;
   }
+  if (msg.MessageType === "SubscriptionConfirmation") return; // not AIS traffic
   const now = Date.now();
   total++;
   out.write(JSON.stringify({ received_at: new Date(now).toISOString(), ...msg }) + "\n");
@@ -327,7 +328,7 @@ ws.addEventListener("error", (ev: any) => console.error("WebSocket error:", ev.m
 ws.addEventListener("close", (ev) => {
   if (!finished) {
     console.error(`Socket closed early (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""}).`);
-    if (total === 0) console.error("No messages received: check that AISSTREAM_API_KEY is valid.");
+    if (total === 0) console.error("No messages received: check that OPENWATERS_API_TOKEN is valid.");
     finish(total > 0 ? 0 : 1);
   }
 });

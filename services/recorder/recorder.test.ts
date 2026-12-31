@@ -1,5 +1,5 @@
 // End-to-end tests for the recorder: runs the real process against stand-in
-// AISStream (WebSocket) and Supabase (HTTP) servers. No network, no secrets.
+// Open Waters (WebSocket) and Supabase (HTTP) servers. No network, no secrets.
 //
 //   node --test services/recorder/
 //
@@ -38,7 +38,7 @@ class Stub {
   subscriptions: Record<string, unknown>[] = [];
   batches: Batch[] = [];
   failNextWrites = 0;
-  /** Upgrades to answer with a 503 instead of 101, like AISStream did on 2026-10-07. */
+  /** Upgrades to answer with a 503 instead of 101, like AISStream (the previous feed) did on 2026-10-07. */
   refuseUpgrades = 0;
   /** Upgrades to leave unanswered: the handshake never completes. */
   hangUpgrades = 0;
@@ -124,7 +124,7 @@ function unmask(frame: Buffer): string {
   return Buffer.from(data.map((b, i) => b ^ mask[i % 4])).toString();
 }
 
-// --- AISStream messages --------------------------------------------------------------
+// --- AIS messages --------------------------------------------------------------
 
 const position = (mmsi: number, sec: number, sog: number, name = "") => ({
   MessageType: "PositionReport",
@@ -188,10 +188,10 @@ describe("recorder", () => {
     healthPort = stub.port + 1;
     rec = startRecorder({
       // Secrets as files, the way the VM hands them over.
-      AISSTREAM_API_KEY_FILE: secretFile("ais", "test-ais-key"),
+      OPENWATERS_API_TOKEN_FILE: secretFile("ais", "test-ais-key"),
       SUPABASE_URL_FILE: secretFile("url", `http://127.0.0.1:${stub.port}`),
       SUPABASE_SECRET_KEY_FILE: secretFile("key", "test-secret"),
-      AISSTREAM_URL: `ws://127.0.0.1:${stub.port}/ws`,
+      OPENWATERS_URL: `ws://127.0.0.1:${stub.port}/ws`,
       ACARTIA_URL: `http://127.0.0.1:${stub.port}/acartia`,
       ACARTIA_POLL_MS: "1000",
       AIS_BBOX: "47.2,-123.6,48.8,-122.1",
@@ -274,7 +274,7 @@ describe("recorder", () => {
   it("reconnects when the stream drops", { timeout: 15_000 }, async () => {
     stub.sockets.at(-1)!.destroy();
     await until(() => stub.subscriptions.length === 2, 10_000, "a second subscription");
-    assert.ok(rec.logs.some((l) => l.message === "AISStream socket closed; reconnecting"));
+    assert.ok(rec.logs.some((l) => l.message === "Open Waters socket closed; reconnecting"));
   });
 
   it("flushes what it holds and exits cleanly on SIGTERM", { timeout: 10_000 }, async () => {
@@ -293,15 +293,15 @@ describe("recorder", () => {
 describe("recorder recovery", () => {
   const stub = new Stub();
   let rec: ReturnType<typeof startRecorder>;
-  const connected = () => rec.logs.filter((l) => l.message === "Connected to AISStream").length;
+  const connected = () => rec.logs.filter((l) => l.message === "Connected to Open Waters").length;
 
   before(async () => {
     await stub.start();
     rec = startRecorder({
-      AISSTREAM_API_KEY: "k",
+      OPENWATERS_API_TOKEN: "k",
       SUPABASE_URL: `http://127.0.0.1:${stub.port}`,
       SUPABASE_SECRET_KEY: "x",
-      AISSTREAM_URL: `ws://127.0.0.1:${stub.port}/ws`,
+      OPENWATERS_URL: `ws://127.0.0.1:${stub.port}/ws`,
       ACARTIA_URL: "off",
       AIS_STALE_MS: "2000",
       AIS_BACKOFF_MAX_MS: "1000",
@@ -326,7 +326,7 @@ describe("recorder recovery", () => {
     stub.hangUpgrades = 1;
     stub.sockets.at(-1)!.destroy();
     await until(() => connected() === before + 1, 15_000, "a connection after a hung handshake");
-    assert.ok(rec.logs.some((l) => l.message === "Stale AISStream socket replaced; reconnecting"));
+    assert.ok(rec.logs.some((l) => l.message === "Stale Open Waters socket replaced; reconnecting"));
   });
 
   it("replaces a socket that goes quiet", { timeout: 10_000 }, async () => {
@@ -339,32 +339,32 @@ describe("recorder configuration", () => {
   it("waits for a secret file that isn't there yet", { timeout: 10_000 }, async () => {
     const late = join(secretsDir, "late-ais-key");
     const r = startRecorder({
-      AISSTREAM_API_KEY_FILE: late,
+      OPENWATERS_API_TOKEN_FILE: late,
       SUPABASE_URL: "http://127.0.0.1:9",
       SUPABASE_SECRET_KEY: "x",
-      AISSTREAM_URL: "ws://127.0.0.1:9/ws",
+      OPENWATERS_URL: "ws://127.0.0.1:9/ws",
       ACARTIA_URL: "off",
     });
-    await until(() => r.logs.some((l) => String(l.message).startsWith("Waiting for AISSTREAM_API_KEY_FILE")), 5_000, "the wait");
+    await until(() => r.logs.some((l) => String(l.message).startsWith("Waiting for OPENWATERS_API_TOKEN_FILE")), 5_000, "the wait");
     writeFileSync(late, "k\n");
     await until(() => r.logs.some((l) => l.message === "Recorder starting"), 5_000, "start-up");
     r.child.kill("SIGKILL");
   });
 
   it("gives up on a secret file that never appears", { timeout: 10_000 }, async () => {
-    const r = startRecorder({ AISSTREAM_API_KEY_FILE: join(secretsDir, "never"), SECRET_WAIT_MS: "1500", SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SECRET_KEY: "x" });
+    const r = startRecorder({ OPENWATERS_API_TOKEN_FILE: join(secretsDir, "never"), SECRET_WAIT_MS: "1500", SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SECRET_KEY: "x" });
     assert.equal(await r.exited, 1);
-    assert.ok(r.logs.some((l) => l.severity === "ERROR" && String(l.message).includes("AISSTREAM_API_KEY_FILE")));
+    assert.ok(r.logs.some((l) => l.severity === "ERROR" && String(l.message).includes("OPENWATERS_API_TOKEN_FILE")));
   });
 
   it("exits with an error when a required key is missing", async () => {
     const r = startRecorder({ SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SECRET_KEY: "x" });
     assert.equal(await r.exited, 1);
-    assert.ok(r.logs.some((l) => l.severity === "ERROR" && String(l.message).includes("AISSTREAM_API_KEY")));
+    assert.ok(r.logs.some((l) => l.severity === "ERROR" && String(l.message).includes("OPENWATERS_API_TOKEN")));
   });
 
   it("rejects a malformed bounding box", async () => {
-    const r = startRecorder({ AISSTREAM_API_KEY: "k", SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SECRET_KEY: "x", AIS_BBOX: "48.8,-122,47.2,-123" });
+    const r = startRecorder({ OPENWATERS_API_TOKEN: "k", SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SECRET_KEY: "x", AIS_BBOX: "48.8,-122,47.2,-123" });
     assert.equal(await r.exited, 1);
     assert.ok(r.logs.some((l) => String(l.message).includes("AIS_BBOX")));
   });

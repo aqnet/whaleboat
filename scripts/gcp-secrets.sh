@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for pair in aisstream-api-key:AISSTREAM_API_KEY supabase-url:SUPABASE_URL supabase-secret-key:SUPABASE_SECRET_KEY; do
+for pair in openwaters-api-token:OPENWATERS_API_TOKEN supabase-url:SUPABASE_URL supabase-secret-key:SUPABASE_SECRET_KEY; do
   name=${pair%%:*}
   var=${pair##*:}
   value=$(grep "^${var}=" .env.local | head -1 | cut -d= -f2- | tr -d '"\r\n' || true)

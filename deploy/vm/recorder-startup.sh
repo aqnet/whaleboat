@@ -30,7 +30,7 @@ docker rm -f recorder >/dev/null 2>&1 || true
 
 # Secrets -> memory-backed files readable only by the container's user (node, uid 1000).
 install -d -m 700 -o 1000 -g 1000 "$SECRETS"
-for pair in aisstream-api-key:AISSTREAM_API_KEY supabase-url:SUPABASE_URL supabase-secret-key:SUPABASE_SECRET_KEY; do
+for pair in openwaters-api-token:OPENWATERS_API_TOKEN supabase-url:SUPABASE_URL supabase-secret-key:SUPABASE_SECRET_KEY; do
   (umask 077; gcloud secrets versions access latest --secret="${pair%%:*}" > "$SECRETS/${pair##*:}")
   chown 1000:1000 "$SECRETS/${pair##*:}"
 done
@@ -42,7 +42,7 @@ docker pull -q "$IMAGE"
 docker run -d --name recorder --restart=always \
   --memory=400m \
   -v "$SECRETS:/secrets:ro" \
-  -e AISSTREAM_API_KEY_FILE=/secrets/AISSTREAM_API_KEY \
+  -e OPENWATERS_API_TOKEN_FILE=/secrets/OPENWATERS_API_TOKEN \
   -e SUPABASE_URL_FILE=/secrets/SUPABASE_URL \
   -e SUPABASE_SECRET_KEY_FILE=/secrets/SUPABASE_SECRET_KEY \
   --log-driver=gcplogs --log-opt gcp-log-cmd=false \
