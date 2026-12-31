@@ -1,4 +1,4 @@
-// Turns raw AISStream sample files (data/samples/*.jsonl, written by
+// Turns AIS sample files (data/samples/*.jsonl, written by
 // scripts/ais-sample.ts) into per-vessel tracks for the map prototype.
 // Mirrors the spec's rules where they matter for drawing: implausible jumps
 // are dropped (§7.1) and a gap over 10 min starts a new segment (§8.2).
@@ -150,7 +150,7 @@ async function loadTracks(id: string, files: string[], since: number | null): Pr
   return tracksFromText(id, files, texts, since);
 }
 
-// Raw AISStream messages (JSON lines, as scripts/ais-sample.ts writes them)
+// AIS messages (JSON lines, as scripts/ais-sample.ts writes them)
 // -> per-vessel tracks. Pure, so it can be tested without files.
 export function tracksFromText(id: string, files: string[], texts: string[], since: number | null): SampleSummary {
   const acc = new Map<number, Acc>();
@@ -165,7 +165,7 @@ export function tracksFromText(id: string, files: string[], texts: string[], sin
 
   for (const line of texts.join("\n").split("\n")) {
     if (!line) continue;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw AISStream JSON; fields are checked where used
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw AIS JSON; fields are checked where used
     let msg: any;
     try {
       msg = JSON.parse(line);
@@ -183,7 +183,8 @@ export function tracksFromText(id: string, files: string[], texts: string[], sin
 
     if (POSITION_TYPES.has(type)) {
       positionReports++;
-      v.cls = type === "PositionReport" ? "A" : "B";
+      // Rebuilt messages can use the Class A types for a Class B boat.
+      if (!msg.Synthesized) v.cls = type === "PositionReport" ? "A" : "B";
       const t = parseAisTime(meta.time_utc) ?? Date.parse(msg.received_at) / 1000;
       if (typeof meta.latitude !== "number" || typeof meta.longitude !== "number") continue;
       v.fixes.push({
@@ -198,12 +199,12 @@ export function tracksFromText(id: string, files: string[], texts: string[], sin
         v.lengthM ??= dimLength(body.Dimension);
       }
     } else if (type === "ShipStaticData") {
-      if (v.cls === "?") v.cls = "A";
+      if (v.cls === "?" && !msg.Synthesized) v.cls = "A";
       v.name = (body.Name ?? "").trim() || v.name;
       v.shipType = body.Type ?? v.shipType;
       v.lengthM = dimLength(body.Dimension) ?? v.lengthM;
     } else if (type === "StaticDataReport") {
-      if (v.cls === "?") v.cls = "B";
+      if (v.cls === "?" && !msg.Synthesized) v.cls = "B";
       if (body.ReportA?.Valid) v.name = (body.ReportA.Name ?? "").trim() || v.name;
       if (body.ReportB?.Valid) {
         v.shipType = body.ReportB.ShipType || v.shipType;

@@ -68,26 +68,20 @@ The box is config-driven (`regions` table), so it can be widened later without a
 
 | Source | Role | Access | Latency | Cost | Notes |
 |---|---|---|---|---|---|
-| **AISStream.io** | Primary live feed | WebSocket `wss://stream.aisstream.io/v0/stream`, API key | Seconds | Free | Community terrestrial receivers, no SLA. |
+| **Open Waters AIS** | Primary live feed (replaced AISStream.io, which shut down 2026-12-31) | WebSocket `wss://ais.openwaters.io/v1/stream`, token | Seconds | Free for non-commercial use | Community terrestrial receivers, no SLA. Personal token: 2 streams, 50 messages/s, 400 sq°. |
 | **Own receiver** (Phase 3) | Gap-fill and redundancy | RTL-SDR v4 or dAISy + AIS-catcher → UDP to the worker | ~0 | ~$200 one-time | Antenna height dominates range. A Camano site sees Saratoga Passage *or* Port Susan. |
 | **AISHub** (Phase 3) | Secondary feed | Requires contributing a receiver | Seconds–min | Free | Only once the receiver is running. |
 | **NOAA MarineCadastre** | Historical backfill (tracks and loiters) | Bulk daily national files | Months behind | Free | ⚠ VERIFY the current format (zipped CSV historically; possibly GeoParquet for newer years). Includes vessel type and length, which are used for registry discovery (§4.3). ⚠ VERIFY the sampling interval: older years were published downsampled to 1-minute fixes. If so, tune loiter thresholds on live data resampled to the same interval, so historical and live loiters stay comparable. |
 
-**AISStream subscription:**
+**Subscription** (token in the `Authorization` header):
 
 ```json
-{
-  "APIKey": "<key>",
-  "BoundingBoxes": [[[47.50, -122.65], [48.30, -122.20]]],
-  "FiltersShipMMSI": ["<registry MMSIs…>"],
-  "FilterMessageTypes": ["PositionReport", "StandardClassBPositionReport",
-                         "ExtendedClassBPositionReport", "ShipStaticData", "StaticDataReport"]
-}
+{ "type": "subscribe", "bbox": [[47.22, -123.6, 48.8, -122.15]], "snapshot": true }
 ```
 
-⚠ VERIFY `FiltersShipMMSI` naming and limits. Fallback: subscribe to the whole box and filter in the worker. Candidate discovery (§4.3) needs box-wide static data anyway.
+Boxes are `[south, west, north, east]`. There is no message-type filter, so the recorder drops what it doesn't need. Every event names its source and licence.
 
-**Class A vs Class B:** small passenger vessels often carry Class B transponders. Class B vessels send their static data (name, dimensions) in message 24 (`StaticDataReport`), not message 5. They also report far less often: every 30 s above 2 kn and **every 3 min below 2 kn**. A slow Class B boat therefore produces only 3–4 fixes in 10 min. Loiter detection (§7.2), the now-cast (§7.5) and the storage estimate (§6.1) account for this. Record `ais_class` for every vessel. ⚠ VERIFY the AISStream message-type names.
+**Class A vs Class B:** small passenger vessels often carry Class B transponders. Class B vessels send their static data (name, dimensions) in message 24 (`StaticDataReport`), not message 5. They also report far less often: every 30 s above 2 kn and **every 3 min below 2 kn**. A slow Class B boat therefore produces only 3–4 fixes in 10 min. Loiter detection (§7.2), the now-cast (§7.5) and the storage estimate (§6.1) account for this. Record `ais_class` for every vessel. Open Waters uses the same message-type names as AISStream did.
 
 ### 4.2 Whale sightings
 
@@ -165,7 +159,7 @@ The registry decides what the entire AIS layer shows. Build it in three tracks:
 
 ```
    ┌───────────────────────┐   ┌───────────────────┐   ┌───────────────────┐
-   │ AISStream (WebSocket) │   │ Acartia (poll 5m) │   │ NOAA CO-OPS tides │
+   │ Open Waters (WS)      │   │ Acartia (poll 5m) │   │ NOAA CO-OPS tides │
    └──────────┬────────────┘   └─────────┬─────────┘   └─────────┬─────────┘
   receiver ─UDP┐│                        │                       │
                ▼▼                        ▼                       ▼
@@ -254,7 +248,7 @@ create table disclosure_policy (           -- §10; exactly one active row
 );
 
 create table source_health (
-  source text primary key,                  -- aisstream | acartia | receiver | tides
+  source text primary key,                  -- openwaters | acartia | receiver | tides
   last_message_at timestamptz, messages_last_hour int,
   status text, updated_at timestamptz
 );
@@ -357,7 +351,7 @@ create table hotspot_cells (
 - Reject invalid MMSIs (not 9 digits, or `000000000` / `111111111` / `123456789`).
 - Reject impossible jumps: implied speed over 45 kn between consecutive fixes.
 - Reject fixes more than 50 m inside the land mask, except within home geofences and marinas. Docked boats often plot on land because of GPS error and coastline resolution.
-- Dedupe across sources on `(mmsi, ts ± 2 s, < 25 m)`. Priority: receiver, then AISStream, then AISHub.
+- Dedupe across sources on `(mmsi, ts ± 2 s, < 25 m)`. Priority: receiver, then Open Waters, then AISHub.
 
 ### 7.2 Loiter detection (per MMSI, streaming)
 A window counts as a loiter when the vessel is **outside** its home geofence and marinas, **SOG < 3 kn for ≥ 10 min** (tolerating spikes ≤ 6 kn lasting ≤ 60 s), and stays **within 1.5 km** of the running centroid.
@@ -554,7 +548,7 @@ Revisit the policy with Orca Network and Acartia maintainers before a public lau
 | Observability | Structured logs (worker), Sentry (app and worker), counters for message rate, loiters, trips and encounters |
 | Cost | Fly.io ~$5 + Supabase Pro $25 + Vercel hobby + R2 (PMTiles, free tier) ≈ **$30/mo**. Pro is needed once positions pass the free tier's 500 MB, within the first couple of months (§6.1). The budget has no headroom. |
 | Secrets | Upstream keys only in the worker. The client never calls upstream APIs. |
-| Attribution | Acartia/Orca Network, salishsea-io, AISStream, NOAA, basemap. ⚠ VERIFY each source's redistribution terms. |
+| Attribution | Acartia/Orca Network, salishsea-io, Open Waters AIS, NOAA, basemap. ⚠ VERIFY each source's redistribution terms. |
 | Privacy | Only registry vessels are displayed. Behavioral discovery needs positions of non-registry passenger vessels, so those go to `candidate_positions`, are purged after 14 days, and are never served by the API. All other non-registry vessels are dropped at ingest. |
 
 ---
@@ -563,7 +557,7 @@ Revisit the policy with Orca Network and Acartia maintainers before a public lau
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0 — Access** (week 1) | AISStream key; Acartia account + **historical access request**; WDFW public records request; bootstrap 5–10 operators and MMSIs; locate the DwC-A | Keys in hand; ≥ 5 vessels resolved; DwC-A downloaded |
+| **0 — Access** (week 1) | Open Waters token; Acartia account + **historical access request**; WDFW public records request; bootstrap 5–10 operators and MMSIs; locate the DwC-A | Keys in hand; ≥ 5 vessels resolved; DwC-A downloaded |
 | **0.5 — Signal spike** (~2 weeks) | 30–90 days of MarineCadastre data for the box → trips + loiter detector (shared track package) → overlay on DwC-A sightings; plot a few vessel-days. **Build the ground-truth set:** hand-label 10–15 days (whale present?, species). Use it to measure loiter precision and recall, compare the two boat-exposure measures, and fit `α` (§7.4). | **Go/no-go:** do loiters line up with sightings and the ground-truth labels well above chance? If not, reshape the product (for example, sightings-first with boats as context). |
 | **1 — History + scoring** | Full backfill (2–3 yrs) of historical fixes → trips (raw fixes stay in DuckDB/Parquet) → loiters → encounters → effort → shrinkage scoring; tide tagging | Month slider shows plausible seasonality (gray whales in Saratoga Passage in spring; SRKW in the central Sound in fall), **and** boats-only and both-evidence encounters show seasonality too. The SRKW pattern may come almost entirely from sightings (§4.5), so on its own it doesn't show that the boat signal works. |
 | **2 — App: live + paths** | Worker → Realtime; live trails; now-cast; 48 h default window and time control with coverage strip (§8.5); vessel-day, trip and replay views; hotspots UI; disclosure policy enforced | Replay of a known whale day is visually convincing on a phone |
@@ -578,8 +572,8 @@ Revisit the policy with Orca Network and Acartia maintainers before a public lau
 2. **Registry coverage.** The boat layer is only as good as the registry. The WDFW request and behavioral discovery are both on the critical path.
 3. **Few operator trips in Saratoga Passage.** Expect sightings to dominate there. The shrinkage and evidence-mix design handles the asymmetry honestly instead of hiding it.
 4. **Loitering isn't always whales** (sea lions, eagles, lunch, breakdowns). Encounter linkage and confidence scoring mitigate this. Never label a boats-only encounter with a species.
-5. **Feed reliability.** AISStream has no SLA. Keep ingest source-agnostic, and add the receiver in Phase 3.
-6. **Terms of use.** Confirm that AISStream, Acartia and the DwC-A allow public redistribution. If they don't, gate the app behind auth or show only aggregates.
+5. **Feed reliability.** Open Waters has no SLA on the free tier. Keep ingest source-agnostic, and add the receiver in Phase 3.
+6. **Terms of use.** Confirm that Open Waters, Acartia and the DwC-A allow public redistribution. If they don't, gate the app behind auth or show only aggregates.
 7. **Disclosure policy acceptance** (§10). Get community input before a public launch.
 8. **Boats may barely cover SRKW.** If commercial operators are restricted from viewing SRKW (§4.5), the boat signal is mostly Bigg's and humpbacks, and SRKW hotspots rest on sightings alone. Show this through the evidence mix instead of implying boat support.
 
@@ -599,7 +593,7 @@ Revisit the policy with Orca Network and Acartia maintainers before a public lau
 ---
 
 ## 15. Reference links
-- AISStream: https://aisstream.io
+- Open Waters AIS: https://openwaters.io/ais/ (API: https://openwaters.io/api/ais/)
 - Acartia: https://acartia.io · https://github.com/salish-sea/acartia
 - Salish Sea data explorer (TS/Supabase prior art, DwC-A): https://github.com/salish-sea/salishsea-io
 - NOAA MarineCadastre AIS: https://marinecadastre.gov/ais/

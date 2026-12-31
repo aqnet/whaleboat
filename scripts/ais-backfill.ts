@@ -44,7 +44,7 @@ const dimLength = (d: any): number | null => {
   return len > 0 ? len : null;
 };
 
-type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null };
+type PositionRow = { mmsi: number; t: number; lon: number; lat: number; sog: number | null; cog: number | null; source: string };
 type VesselRow = { mmsi: number; name: string | null; cls: "A" | "B" | null; ship_type: number | null; length_m: number | null };
 
 async function ingest(positions: PositionRow[], vessels: VesselRow[]) {
@@ -79,7 +79,7 @@ for (const file of files) {
     const body = msg.Message?.[type] ?? {};
 
     if (POSITION_TYPES.has(type)) {
-      v.cls = type === "PositionReport" ? "A" : "B";
+      if (!msg.Synthesized) v.cls = type === "PositionReport" ? "A" : "B";
       if (typeof meta.latitude !== "number" || typeof meta.longitude !== "number") continue;
       positions.push({
         mmsi: meta.MMSI,
@@ -88,18 +88,19 @@ for (const file of files) {
         lat: meta.latitude,
         sog: typeof body.Sog === "number" && body.Sog < 102.3 ? body.Sog : null,
         cog: typeof body.Cog === "number" && body.Cog < 360 ? body.Cog : null,
+        source: msg.Source ?? "aisstream", // samples from before the switch to Open Waters
       });
       if (type === "ExtendedClassBPositionReport") {
         v.ship_type ??= body.Type ?? null;
         v.length_m ??= dimLength(body.Dimension);
       }
     } else if (type === "ShipStaticData") {
-      v.cls ??= "A";
+      if (!msg.Synthesized) v.cls ??= "A";
       v.name = (body.Name ?? "").trim() || v.name;
       v.ship_type = body.Type ?? v.ship_type;
       v.length_m = dimLength(body.Dimension) ?? v.length_m;
     } else if (type === "StaticDataReport") {
-      v.cls ??= "B";
+      if (!msg.Synthesized) v.cls ??= "B";
       if (body.ReportA?.Valid) v.name = (body.ReportA.Name ?? "").trim() || v.name;
       if (body.ReportB?.Valid) {
         v.ship_type = body.ReportB.ShipType || v.ship_type;
